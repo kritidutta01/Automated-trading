@@ -1,0 +1,482 @@
+# =============================================================================
+# OI Gravity - Bitcoin OI-Driven Futures Trading Strategy Configuration
+# =============================================================================
+
+strategy:
+  name: "OI Gravity"
+  symbol: "BTC/USDT"
+  base_timeframe: "15m"
+  description: "Bitcoin options OI creates gravitational fields around key strike prices"
+
+# =============================================================================
+# OI Data Sources
+# =============================================================================
+oi_data:
+  sources:
+    deribit:
+      weight: 0.70
+      base_url: "https://www.deribit.com/api/v2"
+      update_interval_sec: 900  # 15 minutes
+    delta_exchange:
+      weight: 0.30
+      base_url: "https://api.delta.exchange/v2"
+      update_interval_sec: 900
+    coinglass:
+      base_url: "https://open-api.coinglass.com/public/v2"
+      update_interval_sec: 300  # 5 minutes
+      api_key_env: "COINGLASS_API_KEY"
+    binance:
+      base_url: "https://fapi.binance.com"
+      update_interval_sec: 300
+    bybit:
+      base_url: "https://api.bybit.com"
+      update_interval_sec: 300
+
+  # ----- Data Mode -----
+  # "deribit_snapshots" - Use accumulated Deribit live snapshots (BEST QUALITY).
+  #                       Requires running: python collect_oi_snapshots.py
+  #                       Falls back to binance_proxy if no snapshots found.
+  # "binance_proxy"     - Derive OI from free Binance futures snapshot + funding + OHLCV.
+  #                       Works immediately with no setup. Recommended default.
+  # "deribit_live"      - Fetch live Deribit chain each bar (paper/live trading only,
+  #                       very slow for backtests — not recommended for backtesting).
+  # "mock"              - Fully synthetic OI (no API calls, fastest).
+  mode: "deribit_snapshots"
+  binance_symbol: "BTCUSDT"
+  db_path: "oi_gravity.db"       # SQLite database built by collect_oi_snapshots.py
+  # oi_period controls Binance futures OI resolution and data retention:
+  #   "5m"/"15m"/"30m"  → ~30 days history  (use for recent 1-month backtests)
+  #   "1h"              → ~90 days history  (use for 1-3 month backtests)
+  #   "2h"/"4h"         → ~180 days history (use for 3-6 month backtests)
+  #   "8h"/"12h"/"1d"   → full history      (use for 6+ month backtests)
+  # For older date ranges (>30 days ago with 15m), falls back to OHLCV proxy.
+  oi_period: "1h"                # 1h gives 90-day history — best for monthly backtesting
+
+  # OI map construction
+  strike_range_pct: 0.10          # Filter strikes within +/-10% of spot
+  oi_map_refresh_sec: 1800        # Rebuild OI map every 30 minutes
+  tier1_count: 3                  # Top 3 strikes by total OI
+  tier2_threshold_mult: 1.5       # Tier 2: OI > 1.5x median
+  min_total_oi_btc: 1000          # Minimum total OI for valid map
+
+  # OI level classification
+  put_wall_ratio: 2.0             # put_OI > 2x call_OI = PUT WALL
+  call_wall_ratio: 2.0            # call_OI > 2x put_OI = CALL WALL
+  # Otherwise FORTRESS (both within 2x of each other)
+
+  # OI staleness rules
+  staleness:
+    warning_sec: 1800             # 30 min: reduce confidence by 2
+    no_new_entries_sec: 3600      # 1 hour: no new entries
+    halt_sec: 7200                # 2 hours: close all, halt strategy
+
+  # Expiry selection
+  expiry:
+    min_hours_remaining: 24       # Skip expiry < 24h unless heavy OI
+    heavy_oi_threshold_btc: 5000  # Exception: heavy OI >= 5000 BTC if 6-24h
+    heavy_oi_min_hours: 6
+    transition_parallel_hours: 6  # Monitor next expiry in parallel
+    transition_full_hours: 2      # Switch fully to next expiry
+    no_trade_final_hours: 2       # No new trades in final 2h
+
+# =============================================================================
+# PCR (Put-Call Ratio) Interpretation
+# =============================================================================
+pcr:
+  bullish: 1.5                    # PCR > 1.5 = BULLISH
+  mildly_bullish_low: 1.2         # 1.2-1.5 = MILDLY BULLISH
+  mildly_bullish_high: 1.5
+  neutral_low: 0.8                # 0.8-1.2 = NEUTRAL
+  neutral_high: 1.2
+  mildly_bearish_low: 0.5         # 0.5-0.8 = MILDLY BEARISH
+  mildly_bearish_high: 0.8
+  bearish: 0.5                    # PCR < 0.5 = BEARISH
+
+# =============================================================================
+# Technical Indicators (Secondary - timing tools)
+# =============================================================================
+indicators:
+  ema:
+    period_1h: 20                 # 1H EMA for trend direction, trailing stop
+    period_4h: 20                 # 4H EMA for strategic bias
+  bollinger_bands:
+    timeframe: "15m"
+    period: 20
+    std_dev: 2.0
+  rsi:
+    timeframe: "15m"
+    period: 14
+    overbought: 70
+    oversold: 30
+  volume_sma:
+    timeframe: "15m"
+    period: 20
+  atr:
+    timeframe: "1h"
+    period: 14
+
+# =============================================================================
+# Setup Configurations
+# =============================================================================
+setups:
+  # Setup A: OI Magnet Pull (Primary - Highest Frequency)
+  setup_a:
+    name: "OI Magnet Pull"
+    enabled: true
+    priority: 2                    # Priority 2 (after B)
+
+    # Entry conditions
+    oi_distance_min_pct: 0.8       # Target OI level 0.8-3.5% away
+    oi_distance_max_pct: 3.5
+    pcr_long_min: 0.8              # Longs require PCR >= 0.8
+    pcr_short_max: 1.2             # Shorts require PCR <= 1.2
+    volume_surge_mult: 1.3         # Signal candle volume >= 1.3x SMA(20)
+    ema_slope_tolerance: 0.0003    # +/-0.03% slope tolerance
+
+    # Stop loss
+    stop_default_pct: 1.0          # Default: 1.0% from entry
+    stop_min_pct: 0.4
+    stop_max_pct: 1.2
+    stop_swing_buffer_pct: 0.1     # Below swing low - 0.1%
+
+    # Take profit
+    tp1_pct_before_target: 0.5     # TP1: 0.5% before target OI level
+    tp1_close_pct: 50              # Close 50% at TP1
+    tp2_close_pct: 50              # Close 50% at TP2 (at target)
+
+    # Break-even
+    be_buffer_pct: 0.05            # Move stop to entry + 0.05% after TP1
+
+    # Time exits
+    max_hold_hours: 6
+    tp1_not_hit_hours: 4           # If TP1 not hit after 4h
+    profit_tighten_pct: 0.30       # Tighten stop to entry + 30% of profit
+
+  # Setup B: OI Breakout Cascade (Secondary - Lower Freq, Higher R:R)
+  setup_b:
+    name: "OI Breakout Cascade"
+    enabled: true
+    priority: 1                    # Highest priority
+
+    # Entry conditions
+    breakout_close_min_pct: 0.15   # Candle body close >= 0.15% beyond level
+    volume_surge_mult: 2.0         # Breakout candle volume >= 2.0x SMA(20)
+    volume_surge_high_funding: 2.5 # Volume threshold when funding is extreme
+    funding_rate_extreme: 0.0008   # |funding| > 0.08% is extreme
+    liq_cluster_min_pct: 1.0       # Liquidation cluster 1-3% beyond
+    liq_cluster_max_pct: 3.0
+    confirmation_bars: 1           # 1 confirmation bar after breakout
+
+    # Stop loss
+    stop_below_level_pct: 0.3      # Stop = broken OI level -/+ 0.3%
+    stop_min_pct: 0.3
+    stop_max_pct: 0.8
+
+    # Take profit
+    tp1_halfway_to_liq: true       # TP1: halfway to liquidation cluster
+    tp1_close_pct: 40
+    tp2_at_liq: true               # TP2: at liquidation cluster
+    tp2_close_pct: 30
+    tp3_trail: true                # TP3: trail with 1H EMA(20)
+    tp3_close_pct: 30
+
+    # Trailing stop (after TP2)
+    trail_ema_buffer_pct: 0.15     # Trail = 1H EMA(20) +/- 0.15%
+
+    # Break-even after TP1
+    be_buffer_pct: 0.0             # Move to exact breakeven after TP1
+
+    # Time exits
+    max_hold_hours: 8
+    tp1_not_hit_hours: 4
+    profit_tighten_pct: 0.50       # Tighten stop to entry + 50% of profit
+
+  # Setup C: OI Divergence Fade (Tertiary - Counter-Trend, Selective)
+  setup_c:
+    name: "OI Divergence Fade"
+    enabled: true
+    priority: 3                    # Lowest priority
+
+    # Entry conditions
+    price_move_min_pct: 2.0        # Price moved > 2% in last 4-8h
+    price_move_lookback_hours_min: 4
+    price_move_lookback_hours_max: 8
+    low_oi_threshold_mult: 0.5     # OI < 0.5x median = LOW OI ZONE
+    target_oi_distance_min_pct: 1.5  # Major OI level 1.5-3% in fade direction
+    target_oi_distance_max_pct: 3.0
+    declining_volume_candles: 2    # At least 2 candles with declining volume
+    pcr_short_min: 1.0             # Shorts require PCR >= 1.0
+    pcr_long_max: 1.0              # Longs require PCR <= 1.0
+    min_confidence: 4              # Mandatory min confidence for counter-trend
+
+    # Stop loss
+    stop_beyond_extreme_pct: 0.3   # Beyond extreme of move + 0.3%
+    stop_max_pct: 1.5
+
+    # Take profit
+    tp1_at_major_oi: true          # TP1: nearest major OI level
+    tp1_close_pct: 60
+    tp2_at_max_pain: true          # TP2: max pain (if different from TP1)
+    tp2_close_pct: 40
+    # If max pain IS nearest OI level: exit 100% at TP1
+
+    # Break-even
+    be_buffer_pct: 0.1             # After TP1: breakeven + 0.1%
+
+    # Time exits
+    max_hold_hours: 4
+    tp1_not_hit_hours: 2           # Exit at market after 2h regardless
+
+# =============================================================================
+# Confidence Scoring (0-7 points)
+# =============================================================================
+confidence:
+  factors:
+    oi_dominance:
+      description: "OI at target > 2x next largest strike"
+      points: 1
+    pcr_alignment:
+      description: "PCR strongly aligned (>1.5 longs, <0.5 shorts)"
+      points: 1
+    oi_change_confirms:
+      description: "OI change in last 4h confirms direction"
+      points: 1
+    liquidation_cluster:
+      description: "Liquidation cluster exists within 3% in trade direction"
+      points: 1
+    funding_rate_supports:
+      description: "Funding rate supports direction"
+      points: 1
+    expiry_timing:
+      description: "Time to nearest expiry is 6-48 hours"
+      points: 1
+    multi_expiry_aligned:
+      description: "Multiple expiries show same OI structure"
+      points: 1
+
+  sizing_multipliers:
+    low:                           # Score 0-2
+      min_score: 0
+      max_score: 2
+      multiplier: 0.5             # 50% of standard size
+    normal:                        # Score 3-4
+      min_score: 3
+      max_score: 4
+      multiplier: 1.0             # 100% of standard size
+    high:                          # Score 5-7
+      min_score: 5
+      max_score: 7
+      multiplier: 1.25            # 125% of standard size
+      max_risk_pct: 1.25          # Capped at 1.25% risk
+
+# =============================================================================
+# Risk Management
+# =============================================================================
+risk:
+  # Position sizing (adjusted for $500 capital)
+  risk_per_trade_pct: 3.0          # 3% of account equity per trade ($15 on $500)
+  risk_per_trade_min_pct: 2.0      # Low confidence
+  risk_per_trade_max_pct: 5.0      # High confidence, capped
+  max_leverage: 50.0               # Maximum 50x leverage (user trades 25-50x)
+
+  # Loss limits
+  daily_loss_limit_pct: 10.0       # 10% daily loss limit
+  weekly_loss_limit_pct: 20.0      # 20% weekly loss limit
+
+  # Drawdown tiers
+  drawdown:
+    tier1:                         # 0-10%: normal operations
+      max_pct: 10.0
+      risk_per_trade_pct: 3.0
+      max_positions: 2
+      min_confidence: 0
+    tier2:                         # 10-20%: reduced risk
+      max_pct: 20.0
+      risk_per_trade_pct: 2.0
+      max_positions: 1
+      min_confidence: 3
+    tier3:                         # 20-30%: halt then minimal
+      max_pct: 30.0
+      risk_per_trade_pct: 1.0
+      max_positions: 1
+      min_confidence: 5
+      halt_hours: 24
+    tier4:                         # >12%: full halt
+      max_pct: 100.0
+      halt: true
+
+  # Consecutive loss protocol
+  consecutive_losses:
+    after_3:
+      size_mult: 0.5
+      min_confidence: 3
+    after_5:
+      halt_hours: 4
+      size_mult: 0.5
+      reduced_trades: 3            # 50% size for next 3 trades
+    after_7:
+      halt_hours: 24
+      review_required: true
+
+  # Concurrent positions
+  max_concurrent_positions: 2
+  max_combined_risk_pct: 1.5       # Combined risk <= 1.5% of equity
+  no_dual_setup_b: true            # Cannot have 2 Setup B's
+
+# =============================================================================
+# Volatility Regime (ATR-Based)
+# =============================================================================
+volatility_regime:
+  atr_rolling_days: 30             # 30-day rolling percentile
+  regimes:
+    dead:
+      percentile_max: 10
+      trade: false                 # No trading
+    low:
+      percentile_min: 10
+      percentile_max: 30
+      allowed_setups: ["A"]        # Setup A only
+      size_mult: 0.75
+      target_reduction: 0.75       # TP at 75% of normal distance
+    normal:
+      percentile_min: 30
+      percentile_max: 80
+      allowed_setups: ["A", "B", "C"]
+      size_mult: 1.0
+    high:
+      percentile_min: 80
+      percentile_max: 95
+      allowed_setups: ["A", "B", "C"]
+      size_mult: 0.75
+      stop_widening: 1.25          # +25% wider stops
+    extreme:
+      percentile_min: 95
+      allowed_setups: ["B"]        # Setup B only
+      size_mult: 0.5
+
+# =============================================================================
+# OI Map Clarity Filter
+# =============================================================================
+oi_clarity:
+  clear:
+    min_tier1_levels: 2            # At least 2 Tier 1 levels within +/-5%
+    require_above_and_below: true  # One above AND one below price
+    max_pain_within_tier1: true
+    tier1_min_oi_mult: 2.0         # Tier 1 levels > 2x median OI for CLEAR status
+  ambiguous:
+    # Only 1 Tier 1, or Tier 1 levels < 1% apart, or flat OI
+    allowed_setups: ["A"]
+    min_confidence: 4
+    size_mult: 0.5
+  no_map:
+    trade: false                   # Strategy halted
+
+# =============================================================================
+# Time-of-Day Preferences (UTC)
+# =============================================================================
+session:
+  preferred:                       # 100% size
+    - start: "00:00"
+      end: "03:00"
+      label: "Asian Open"
+    - start: "08:00"
+      end: "11:00"
+      label: "London Open"
+    - start: "13:30"
+      end: "16:00"
+      label: "US Open"
+  acceptable:                      # 75% size
+    - start: "03:00"
+      end: "08:00"
+      label: "Asian Session"
+    - start: "16:00"
+      end: "20:00"
+      label: "US Afternoon"
+  avoid:                           # No new entries
+    - start: "20:00"
+      end: "00:00"
+      label: "Low Liquidity"
+
+# =============================================================================
+# Funding Rate Thresholds
+# =============================================================================
+funding_rate:
+  bullish_lean: -0.0003            # < -0.03%: crowded short, bullish
+  bearish_lean: 0.0005             # > +0.05%: crowded long, bearish
+  extreme_positive: 0.0008         # > +0.08%: extreme
+  extreme_negative: -0.0008        # < -0.08%: extreme
+  extreme_size_mult: 0.5           # 50% size in extreme
+
+# =============================================================================
+# Emergency Exit Conditions
+# =============================================================================
+emergency:
+  single_candle_adverse_pct: 2.0   # Exit if >2% move against in single 15m candle
+  connectivity_loss_sec: 60        # Exit if exchange connectivity lost >60s
+  oi_target_disappear_exit_pct: 50 # Exit 50% if target OI level disappears
+
+# =============================================================================
+# Technical Filter Rules
+# =============================================================================
+filters:
+  trend:
+    # Longs: Price > 1H EMA(20) OR slope >= -0.03%
+    # Shorts: Price < 1H EMA(20) OR slope <= +0.03%
+    ema_slope_tolerance: 0.0003
+  strategic_bias:
+    # Avoid new longs if price > 2% above 4H EMA(20)
+    # Avoid new shorts if price < 2% below 4H EMA(20)
+    overextension_pct: 2.0
+  volume:
+    setup_a_mult: 1.3
+    setup_b_mult: 2.0
+    setup_c_declining_candles: 2
+
+# =============================================================================
+# Backtesting Configuration
+# =============================================================================
+backtesting:
+  start_date: "2024-06-01"
+  end_date: "2025-01-31"
+  initial_capital: 500
+  fees:
+    maker: 0.0004                  # 0.04%
+    taker: 0.0006                  # 0.06%
+  slippage:
+    normal: 0.0002                 # 0.02%
+    low_liquidity: 0.0005          # 0.05%
+  execution_delay_ms: 200
+
+# =============================================================================
+# Dashboard Configuration
+# =============================================================================
+dashboard:
+  theme: "dark"
+  refresh_interval_sec: 5
+  chart_height: 600
+  default_timeframe: "15m"
+  port: 8050
+  debug: false
+  color_scheme:
+    buy: "#00ff88"
+    sell: "#ff4444"
+    neutral: "#ffaa00"
+    background: "#1a1a2e"
+    card_bg: "#16213e"
+    text: "#eaeaea"
+    grid: "#2a2a4a"
+    put_wall: "#00ff88"
+    call_wall: "#ff4444"
+    fortress: "#ffaa00"
+    max_pain: "#aa55ff"
+
+# =============================================================================
+# Logging
+# =============================================================================
+logging:
+  level: "INFO"
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  log_file: "oi_gravity.log"
+  log_trades: true
+  log_oi_maps: true
+  log_signals: true
